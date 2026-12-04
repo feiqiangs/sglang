@@ -103,6 +103,10 @@ class PrefillBudget:
     # True when admission prices each demand on the allocator rather than
     # against a remaining token count; such a budget has no `remaining_total`.
     prices_by_demand = False
+    # Set by the adder when work other than the admitted batch holds memory it
+    # gives back when it ends (finished prefills awaiting a PD transfer, running
+    # requests past their token budget): a refusal then means wait, not abort.
+    others_hold_memory = False
 
     def __init__(self, allocator, tree_cache, *, num_mixed_decode_tokens: int = 0):
         self.allocator = allocator
@@ -372,6 +376,20 @@ class SWAPrefillBudget(PrefillBudget):
             )
         return cap
 
+    def _waiting_frees_memory(self) -> bool:
+        """Whether waiting can free SWA memory: work already admitted or running,
+        a forward pass in flight, an in-flight host transfer holding locks, or a
+        row other work holds (a PD transfer awaiting its decode peer, a running
+        request past its token budget, which `total_offset` does not price)."""
+        if self.total_offset > 0 or self.swa_offset > 0:
+            return True
+        if self.others_hold_memory:
+            return True
+        steps = getattr(self.allocator, "forward_steps", None)
+        if steps is not None and steps.in_flight():
+            return True
+        return bool(self.tree_cache.transfers_in_flight())
+
     def check_prefill(
         self,
         *,
@@ -386,6 +404,7 @@ class SWAPrefillBudget(PrefillBudget):
         host_hit_tokens: int = 0,
         held_state_slots: int = 0,
     ) -> tuple[bool, int | None]:
+        self.unschedulable = False
         if total_tokens + state_slots * self.state_slot_cost >= self.remaining_total:
             return False, None
         prefix_tokens = input_tokens - extend_input_len
@@ -409,8 +428,13 @@ class SWAPrefillBudget(PrefillBudget):
             return True, chunk_limit
         # Only permanent shortfalls may shrink a chunk. Transient pressure waits
         # so a new prefill does not consume running decodes' window headroom.
+        # When nothing will free memory (e.g. idle pool where the request's own
+        # pinned prefix reduces remaining_window below needed), treat it as
+        # permanent so the request chunks or is marked unschedulable instead of
+        # livelocking in NO_TOKEN forever.
         cap = 0
-        if self.swa_never_fits(
+        waiting_frees = self._waiting_frees_memory()
+        if not waiting_frees or self.swa_never_fits(
             extend_input_len,
             max_new_tokens,
             chunk_limit=chunk_limit,
@@ -427,6 +451,8 @@ class SWAPrefillBudget(PrefillBudget):
                 granule = chunk_granule(self.page_size, chunk_align)
                 cap = cap // granule * granule
         if chunk_limit is None or cap <= 0:
+            if not waiting_frees:
+                self.unschedulable = True
             return False, None
         return True, min(chunk_limit, cap)
 

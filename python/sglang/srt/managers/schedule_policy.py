@@ -738,6 +738,14 @@ class PrefillAdder:
                 ]
             )
 
+        # Work the offset above does not price still gives its memory back when
+        # it ends: a request past its token budget stays in the batch until it
+        # is filtered out, and a finished prefill holds KV until decode pulls it.
+        self.memory_budget.others_hold_memory = bool(
+            self.kv_awaiting_transfer
+            or (running_batch is not None and running_batch.reqs)
+        )
+
         self.is_hybrid_swa = self.token_to_kv_pool_allocator.has_window_pool
         self.is_hybrid_ssm_cache = self.tree_cache.supports_mamba()
 
